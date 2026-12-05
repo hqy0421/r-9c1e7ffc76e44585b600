@@ -12,6 +12,7 @@ from PIL import Image, ImageTk
 from lensrail.project import import_frames, load_project, save_project, Stroke
 from lensrail.registration import intersect
 from lensrail.render import COLORS, export_png, render_project, render_strokes
+from lensrail.retouching.gray_match import GrayMatchError, tone_fix_for_box
 from lensrail.samples import make_sample
 from .inspection_panel import InspectionPanel
 from .compare_desk import CompareDesk
@@ -22,7 +23,15 @@ from .quality_desk import QualityDesk
 from .training_desk import TrainingDesk
 
 VIEWS = ("Composite", "Focus map", "Aligned frame", "Reference")
-MODES = ("Inspect", "Align", "Crop", "Override", "Erase")
+MODES = ("Inspect", "Align", "Crop", "Override", "Erase", "Gray match")
+#: Mode labels accepted from scripted flows or alternate wording.
+GRAY_MATCH_MODES = frozenset(("Gray match", "Match gray", "Gray edge",
+                              "Brightness match", "Tone match", "Gray reference"))
+GRAY_MODE_STATUS = (
+    "Select the affected layer in the focus-layer list, then drag a short stretch "
+    "of the shared gray edge in the overlap. Saturated pixels are ignored and the "
+    "layer is compensated to the first frame's brightness."
+)
 BG = "#192229"
 PANEL = "#22303a"
 INK = "#eef2eb"
@@ -92,7 +101,7 @@ class Desk:
         view.bind("<<ComboboxSelected>>", lambda event: self._paint())
         ttk.Label(controls, text="Tool").pack(side="left", padx=(0, 5))
         mode = ttk.Combobox(controls, values=MODES, textvariable=self.mode,
-                            state="readonly", width=10)
+                            state="readonly", width=12)
         mode.pack(side="left")
         mode.bind("<<ComboboxSelected>>", lambda event: self.set_mode(self.mode.get()))
 
@@ -119,6 +128,8 @@ class Desk:
                    command=self.reset_crop).pack(fill="x", pady=2)
         ttk.Button(sidebar, text="Clear alignment",
                    command=self.clear_alignment).pack(fill="x", pady=2)
+        ttk.Button(sidebar, text="Reset gray matches",
+                   command=self.reset_tones).pack(fill="x", pady=2)
         ttk.Label(self.root, textvariable=self.status, style="Muted.TLabel",
                   padding=(16, 10)).grid(row=2, column=0, sticky="ew")
 
@@ -283,17 +294,20 @@ class Desk:
 
     def _show(self, project, result, dirty, *, layer):
         self.project, self.result, self.dirty = project, result, dirty
+        matched = {tone.layer_id for tone in project.tones}
         self.layers.delete(0, "end")
         for index, placement in enumerate(result.placements):
             source = placement.layer
-            self.layers.insert("end", f" {source.label}  [{placement.dx:+}, {placement.dy:+}]")
+            marker = " ~" if source.id in matched else ""
+            self.layers.insert("end", f" {source.label}{marker}  [{placement.dx:+}, {placement.dy:+}]")
             self.layers.itemconfigure(index, fg="#%02x%02x%02x" % COLORS[index])
         self.layers.selection_set(layer)
         self.layers.see(layer)
         width, height = result.composite.size
         self.metadata.set(f"Output {width} × {height} px\n"
                           f"Shared coverage {result.coverage}\n"
-                          f"Edit marks {len(project.strokes)}")
+                          f"Edit marks {len(project.strokes)}\n"
+                          f"Gray matches {len(project.tones)}")
         self._title()
         self._paint()
 
@@ -322,7 +336,9 @@ class Desk:
             "Override": "Choose a focus layer, then drag over the area to copy its aligned pixels.",
             "Erase": "Drag to return a region to automatic selection.",
             "Inspect": "Click to inspect final and automatic sources at a pixel.",
-        }[mode])
+            "Gray match": GRAY_MODE_STATUS,
+        }.get(mode, GRAY_MODE_STATUS if mode in GRAY_MATCH_MODES
+              else "Choose a tool, then drag on the canvas."))
 
     def undo_override(self):
         if self.project and self.project.strokes:
@@ -339,6 +355,15 @@ class Desk:
         if self.project and self.project.anchor is not None:
             if self._change(replace(self.project, anchor=None)):
                 self.status.set("Cleared alignment. Frames use their original origins.")
+
+    def reset_tones(self):
+        if self.project is None:
+            return
+        if not self.project.tones:
+            self.status.set("No gray-edge brightness matches to clear.")
+            return
+        if self._change(replace(self.project, tones=()), reuse_placement=True):
+            self.status.set("Cleared gray matches; every layer uses its original brightness.")
 
     def _preview(self):
         which = self.view.get()
@@ -431,6 +456,8 @@ class Desk:
         elif mode == "Crop":
             if self._change(replace(self.project, crop=box), reuse_placement=True):
                 self.status.set("Cropped to the portion within shared coverage.")
+        elif mode in GRAY_MATCH_MODES:
+            self.apply_gray_match(box)
         elif mode in ("Override", "Erase"):
             if intersect(box, self.result.area) is None:
                 self.status.set("Draw the edit within the output area.")
@@ -439,6 +466,43 @@ class Desk:
             project = replace(self.project, strokes=(*self.project.strokes, Stroke(box, identity)))
             if self._change(project, strokes_only=True):
                 self.status.set("Updated the output pixels.")
+
+    def apply_gray_match(self, box):
+        """Measure the shared gray edge and compensate the selected layer.
+
+        On insufficient usable gray pixels the project and render are left
+        untouched, so the canvas keeps showing the previous picture.
+        """
+        if self.project is None or self.result is None:
+            return
+        target_index = self._selected()
+        if target_index == 0:
+            self.status.set("Frame 1 is the reference brightness. Select the affected layer "
+                            "(2nd or later) in the focus-layer list, then drag the gray edge.")
+            self.root.bell()
+            return
+        try:
+            fix = tone_fix_for_box(self.project, self.result, target_index, box)
+        except GrayMatchError as error:
+            # Nothing is changed and no re-render happens: the previous picture stays.
+            self.status.set(f"{error} The previous picture is kept.")
+            self.root.bell()
+            return
+        # One compensation per layer: a new segment replaces the old gain.
+        tones = tuple(tone for tone in self.project.tones
+                      if tone.layer_id != fix.layer_id) + (fix,)
+        project = replace(self.project, tones=tones)
+        if not self._change(project, reuse_placement=True):
+            return
+        self.view.set("Aligned frame")
+        self._paint()
+        label = self.project.layers[target_index].label
+        direction = "brighter" if fix.gain > 1 else "darker"
+        self.status.set(
+            f"Matched the gray edge of {label} to frame 1: gain {fix.gain:.3f} "
+            f"({(fix.gain - 1) * 100:+.1f}%, {direction}), using {fix.pixels} "
+            f"non-saturated gray pixels. Aligned frame and composite now share these pixels."
+        )
 
     def _inspect(self, x, y):
         hit = self.result.probe(x, y)

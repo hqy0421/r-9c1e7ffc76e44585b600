@@ -1,6 +1,7 @@
 """Editable project and local frame I/O."""
 
 from dataclasses import asdict, dataclass
+from math import isfinite
 from pathlib import Path
 import json
 import os
@@ -14,6 +15,10 @@ FORMATS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 MAX_FRAMES = 16
 MAX_FRAME_PIXELS = 4_000_000
 MAX_STACK_PIXELS = 18_000_000
+
+#: Accepted range for a measured/persisted gray-edge brightness gain.
+MIN_TONE_GAIN = 0.05
+MAX_TONE_GAIN = 20.0
 
 
 @dataclass(frozen=True)
@@ -31,11 +36,30 @@ class Stroke:
 
 
 @dataclass(frozen=True)
+class ToneFix:
+    """Multiplicative brightness compensation for one layer.
+
+    The gain was derived from the same gray-edge segment (``box`` in reference
+    grid coordinates) measured against the first frame.  ``reference_mean``
+    and ``target_mean`` are the non-saturated luminance means that produced
+    ``gain = reference_mean / target_mean``.
+    """
+
+    layer_id: str
+    gain: float
+    reference_mean: float = 0.0
+    target_mean: float = 0.0
+    pixels: int = 0
+    box: Box | None = None
+
+
+@dataclass(frozen=True)
 class Project:
     layers: tuple[Layer, ...]
     anchor: Box | None = None
     crop: Box | None = None
     strokes: tuple[Stroke, ...] = ()
+    tones: tuple[ToneFix, ...] = ()
 
 
 def box_value(data) -> Box:
@@ -104,7 +128,29 @@ def load_project(path) -> Project:
         if identity is not None and identity not in ids:
             raise ValueError(f"Override uses a missing layer: {identity}")
         strokes.append(Stroke(box_value(row["box"]), identity))
-    return Project(layers, anchor, crop, tuple(strokes))
+    tones = []
+    for row in data.get("tones", ()):
+        identity = row["layer_id"]
+        if identity not in ids:
+            raise ValueError(f"Brightness match uses a missing layer: {identity}")
+        gain = row["gain"]
+        if (isinstance(gain, bool) or not isinstance(gain, (int, float))
+                or not isfinite(gain)
+                or not MIN_TONE_GAIN <= float(gain) <= MAX_TONE_GAIN):
+            raise ValueError(
+                f"Brightness gain must be a number between {MIN_TONE_GAIN} and {MAX_TONE_GAIN}."
+            )
+        tone_box = None if row.get("box") is None else box_value(row["box"])
+        pixels = row.get("pixels", 0)
+        if type(pixels) is not int or pixels < 0:
+            raise ValueError("Brightness match pixel count is invalid.")
+        tones.append(ToneFix(
+            identity, float(gain),
+            float(row.get("reference_mean", 0.0)),
+            float(row.get("target_mean", 0.0)),
+            pixels, tone_box,
+        ))
+    return Project(layers, anchor, crop, tuple(strokes), tuple(tones))
 
 
 def save_project(project: Project, path) -> None:
@@ -121,6 +167,7 @@ def save_project(project: Project, path) -> None:
         "anchor": project.anchor,
         "crop": project.crop,
         "strokes": [asdict(stroke) for stroke in project.strokes],
+        "tones": [asdict(tone) for tone in project.tones],
     }
     temporary = None
     try:

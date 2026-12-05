@@ -30,5 +30,6 @@ def proof_identity(project: Project, result, source=None) -> str:
         "owners": pixels_identity(result.owners),
         "area": result.area,
         "strokes": [asdict(stroke) for stroke in project.strokes],
+        "tones": [asdict(tone) for tone in project.tones],
     }
     return sha256(json.dumps(rendition, ensure_ascii=False, sort_keys=True).encode()).hexdigest()

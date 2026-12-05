@@ -6,9 +6,16 @@ from pathlib import Path
 from PIL import Image
 
 from lensrail.focus import automatic_map, compose
-from lensrail.project import Box, Project
+from lensrail.project import Box, Project, ToneFix
 from lensrail.registration import Placement, intersect, register
 from lensrail.retouch import apply_strokes
+from lensrail.retouching.gray_match import (
+    GrayMatch,
+    GrayMatchError,
+    apply_tone_fixes,
+    measure_gray_segment,
+    tone_fix_for_box,
+)
 
 COLORS = (
     (242, 143, 100), (72, 197, 191), (172, 155, 242), (234, 205, 88),
@@ -52,6 +59,12 @@ def render_project(project: Project, placements: tuple[Placement, ...] | None = 
     if area is None:
         raise ValueError("The requested crop misses the shared coverage.")
     aligned = tuple(placement.sample(area) for placement in placements)
+    # Gray-edge brightness compensation is baked into the aligned layer pixels
+    # before focus scoring, so every view and the export share the same values.
+    aligned = tuple(
+        apply_tone_fixes(image, layer.id, project.tones)
+        for image, layer in zip(aligned, project.layers, strict=True)
+    )
     automatic = automatic_map(aligned)
     owners, composite = _finish(project, area, aligned, automatic)
     return Render(placements, coverage, area, aligned, automatic, owners, composite)
